@@ -4,7 +4,7 @@
     function startPlugin() {
         window.plugin_send_to_player_ready = true;
 
-        // Вспомогательная функция получения адреса TorrServer из настроек Lampa
+        // Получение адреса TorrServer из настроек Lampa
         function getTorrServerUrl() {
             var url = Lampa.Storage.field('torrserver_url');
             var use_two = Lampa.Storage.field('torrserver_use_link') === 'two';
@@ -16,7 +16,7 @@
             return url.replace(/\/+$/, '');
         }
 
-        // Формирование заголовков (если в TorrServer включена авторизация)
+        // Заголовки авторизации для TorrServer
         function getAuthHeaders() {
             var headers = { 'Content-Type': 'application/json' };
             if (Lampa.Storage.field('torrserver_auth')) {
@@ -27,7 +27,7 @@
             return headers;
         }
 
-        // Отправка временного magnet в TorrServer и запуск плейлиста в плеере
+        // Отправка временного magnet в TorrServer и запуск M3U-плейлиста
         function sendMagnetAndPlay(element) {
             var tsUrl = getTorrServerUrl();
             if (!tsUrl) {
@@ -35,7 +35,7 @@
                 return;
             }
 
-            var magnet = element.MagnetUri || element.Link || element.magnet;
+            var magnet = element.MagnetUri || element.Link || element.magnet || element.url;
             if (!magnet) {
                 Lampa.Noty.show('У этой раздачи не найдена magnet-ссылка');
                 return;
@@ -46,9 +46,9 @@
             var payload = {
                 action: 'add',
                 link: magnet,
-                title: element.Title || 'Lampa Temp Stream',
-                poster: element.Poster || '',
-                save_to_db: false // Временное добавление (без сохранения в базу TorrServer)
+                title: element.Title || element.title || 'Lampa Temp Stream',
+                poster: element.Poster || element.poster || '',
+                save_to_db: false // Временное добавление без сохранения в базу
             };
 
             $.ajax({
@@ -66,14 +66,13 @@
                         return;
                     }
 
-                    // Формируем прямую ссылку на M3U-плейлист раздачи
+                    // Ссылка на M3U-плейлист (актуально для TorrServer Matrix)
                     var playlistUrl = tsUrl + '/stream/playlist.m3u?link=' + hash + '&m3u';
 
                     Lampa.Noty.show('Передача плейлиста в плеер...');
 
-                    // Запускаем воспроизведение (Lampa передаст ссылку во внешний или внутренний плеер согласно настройкам)
                     Lampa.Player.play({
-                        title: element.Title || 'Плейлист TorrServer',
+                        title: element.Title || element.title || 'Плейлист TorrServer',
                         url: playlistUrl
                     });
                 },
@@ -83,17 +82,54 @@
             });
         }
 
-        // Подписываемся на формирование контекстного меню в списке торрентов
-        Lampa.Listener.follow('torrent', function (e) {
-            if (e.type === 'context' && e.params && e.params.menu) {
-                e.params.menu.push({
-                    title: 'Отправить ссылку на плеер',
-                    onSelect: function () {
-                        sendMagnetAndPlay(e.element);
+        // Перехватываем открытие меню "Действие" (Lampa.Select.show)
+        var origSelectShow = Lampa.Select.show;
+        Lampa.Select.show = function (params) {
+            try {
+                // Проверяем, что мы в разделе торрентов и открывается меню действий раздачи
+                var active = Lampa.Activity.active();
+                var isTorrentScreen = active && (active.component === 'torrents' || active.component === 'torrents_view');
+
+                if (isTorrentScreen && params && Array.isArray(params.items)) {
+                    // Ищем характерные пункты меню раздачи (например, "Добавить в «Мои торренты»" или "Пометить")
+                    var isTorrentActionMenu = params.items.some(function (item) {
+                        var t = (item.title || '').toLowerCase();
+                        return t.indexOf('мои торренты') !== -1 || t.indexOf('пометить') !== -1;
+                    });
+
+                    if (isTorrentActionMenu) {
+                        // Получаем данные выделенной в данный момент карточки торрента
+                        var focused = $('.torrent-item.focus, .selector.focus').first();
+                        var itemData = focused.data('item') || focused.data('json') || focused[0]?.item_data;
+
+                        // Если данные не привязаны к DOM, берем по индексу из активного списка
+                        if (!itemData && active.activity && active.activity.render) {
+                            var index = focused.index();
+                            if (active.torrents && active.torrents[index]) {
+                                itemData = active.torrents[index];
+                            }
+                        }
+
+                        // Добавляем наш пункт в начало списка действий
+                        params.items.unshift({
+                            title: 'Отправить ссылку на плеер',
+                            subtitle: 'Временный magnet в TorrServer → плейлист в плеер',
+                            onSelect: function () {
+                                if (itemData) {
+                                    sendMagnetAndPlay(itemData);
+                                } else {
+                                    Lampa.Noty.show('Не удалось получить данные раздачи');
+                                }
+                            }
+                        });
                     }
-                });
+                }
+            } catch (err) {
+                console.error('Plugin send_to_player error:', err);
             }
-        });
+
+            return origSelectShow.apply(this, arguments);
+        };
     }
 
     if (!window.plugin_send_to_player_ready) {
