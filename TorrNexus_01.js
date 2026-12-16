@@ -2,9 +2,9 @@
     'use strict';
 
     function startPlugin() {
+        if (window.plugin_send_to_player_ready) return;
         window.plugin_send_to_player_ready = true;
 
-        // Получение адреса TorrServer из настроек Lampa
         function getTorrServerUrl() {
             var url = Lampa.Storage.field('torrserver_url');
             var use_two = Lampa.Storage.field('torrserver_use_link') === 'two';
@@ -16,7 +16,6 @@
             return url.replace(/\/+$/, '');
         }
 
-        // Заголовки авторизации для TorrServer
         function getAuthHeaders() {
             var headers = { 'Content-Type': 'application/json' };
             if (Lampa.Storage.field('torrserver_auth')) {
@@ -27,7 +26,6 @@
             return headers;
         }
 
-        // Отправка временного magnet в TorrServer и запуск M3U-плейлиста
         function sendMagnetAndPlay(element) {
             var tsUrl = getTorrServerUrl();
             if (!tsUrl) {
@@ -48,7 +46,7 @@
                 link: magnet,
                 title: element.Title || element.title || 'Lampa Temp Stream',
                 poster: element.Poster || element.poster || '',
-                save_to_db: false // Временное добавление без сохранения в базу
+                save_to_db: false
             };
 
             $.ajax({
@@ -66,7 +64,6 @@
                         return;
                     }
 
-                    // Ссылка на M3U-плейлист (актуально для TorrServer Matrix)
                     var playlistUrl = tsUrl + '/stream/playlist.m3u?link=' + hash + '&m3u';
 
                     Lampa.Noty.show('Передача плейлиста в плеер...');
@@ -82,62 +79,84 @@
             });
         }
 
-        // Перехватываем открытие меню "Действие" (Lampa.Select.show)
+        // Перехватываем создание карточки торрента, чтобы надежно сохранить её данные
+        var origTemplateGet = Lampa.Template.get;
+        Lampa.Template.get = function (name, data, plain) {
+            var res = origTemplateGet.apply(this, arguments);
+            if (name === 'torrent' && data && typeof res !== 'string') {
+                res.data('torrent_item_data', data);
+            }
+            return res;
+        };
+
+        // Перехватываем открытие меню Select
         var origSelectShow = Lampa.Select.show;
         Lampa.Select.show = function (params) {
             try {
-                // Проверяем, что мы в разделе торрентов и открывается меню действий раздачи
-                var active = Lampa.Activity.active();
-                var isTorrentScreen = active && (active.component === 'torrents' || active.component === 'torrents_view');
-
-                if (isTorrentScreen && params && Array.isArray(params.items)) {
-                    // Ищем характерные пункты меню раздачи (например, "Добавить в «Мои торренты»" или "Пометить")
-                    var isTorrentActionMenu = params.items.some(function (item) {
-                        var t = (item.title || '').toLowerCase();
-                        return t.indexOf('мои торренты') !== -1 || t.indexOf('пометить') !== -1;
+                if (params && Array.isArray(params.items)) {
+                    // Проверяем по тексту пунктов, что это именно меню действий торрента
+                    var isTorrentMenu = params.items.some(function (item) {
+                        var str = JSON.stringify(item).toLowerCase();
+                        return str.indexOf('мои торренты') !== -1 || str.indexOf('пометить') !== -1;
                     });
 
-                    if (isTorrentActionMenu) {
-                        // Получаем данные выделенной в данный момент карточки торрента
-                        var focused = $('.torrent-item.focus, .selector.focus').first();
-                        var itemData = focused.data('item') || focused.data('json') || focused[0]?.item_data;
+                    if (isTorrentMenu) {
+                        // Берем элемент в фокусе (или под курсором)
+                        var focused = $('.torrent-item.focus, .selector.focus, .torrent-item:hover').first();
+                        var itemData = focused.data('torrent_item_data') || focused.data('item') || focused.data('json');
 
-                        // Если данные не привязаны к DOM, берем по индексу из активного списка
-                        if (!itemData && active.activity && active.activity.render) {
-                            var index = focused.index();
-                            if (active.torrents && active.torrents[index]) {
-                                itemData = active.torrents[index];
+                        // Запасной вариант: ищем данные в активном компоненте Lampa
+                        if (!itemData) {
+                            var active = Lampa.Activity.active();
+                            if (active && active.activity && active.activity.component) {
+                                var comp = active.activity.component;
+                                // Пробуем вытащить массив раздач из компонента
+                                var list = comp.torrents || comp.results || comp.items;
+                                if (Array.isArray(list)) {
+                                    var idx = $('.torrent-item').index(focused);
+                                    if (idx >= 0 && list[idx]) itemData = list[idx];
+                                }
                             }
                         }
 
-                        // Добавляем наш пункт в начало списка действий
-                        params.items.unshift({
+                        var customItem = {
                             title: 'Отправить ссылку на плеер',
                             subtitle: 'Временный magnet в TorrServer → плейлист в плеер',
-                            onSelect: function () {
+                            send_to_player_action: true
+                        };
+
+                        params.items.unshift(customItem);
+
+                        // Оборачиваем общий обработчик выбора пункта меню
+                        var origOnSelect = params.onSelect;
+                        params.onSelect = function (selectedItem) {
+                            if (selectedItem && selectedItem.send_to_player_action) {
+                                Lampa.Select.close();
                                 if (itemData) {
                                     sendMagnetAndPlay(itemData);
                                 } else {
-                                    Lampa.Noty.show('Не удалось получить данные раздачи');
+                                    Lampa.Noty.show('Не удалось определить данные раздачи');
                                 }
+                                return;
                             }
-                        });
+                            if (typeof origOnSelect === 'function') {
+                                origOnSelect.apply(this, arguments);
+                            }
+                        };
                     }
                 }
-            } catch (err) {
-                console.error('Plugin send_to_player error:', err);
+            } catch (e) {
+                console.error('send_to_player error:', e);
             }
 
             return origSelectShow.apply(this, arguments);
         };
     }
 
-    if (!window.plugin_send_to_player_ready) {
-        if (window.appready) startPlugin();
-        else {
-            Lampa.Listener.follow('app', function (e) {
-                if (e.type === 'ready') startPlugin();
-            });
-        }
+    if (window.appready) startPlugin();
+    else {
+        Lampa.Listener.follow('app', function (e) {
+            if (e.type === 'ready') startPlugin();
+        });
     }
 })();
